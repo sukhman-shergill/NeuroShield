@@ -3,17 +3,18 @@ Hybrid CNN-LSTM-Attention model for network intrusion detection.
 
 Architecture:
     Input (sequence_length, num_features)
-      → Conv1D (64 filters, k=3) → BatchNorm → ReLU → SpatialDropout1D(0.2)
-      → Conv1D (128 filters, k=3) → BatchNorm → ReLU → MaxPool1D(2)
+      → Conv1D (128 filters, k=3) → BatchNorm → ReLU → SpatialDropout1D(0.2)
+      → Conv1D (256 filters, k=3) → BatchNorm → ReLU → MaxPool1D(2)
       → SpatialDropout1D(0.2)
-      → Bidirectional LSTM (128 units, return_sequences=True)
-      → Dropout(0.2)
+      → Bidirectional LSTM (256 units, return_sequences=True)
+      → Dropout(0.15)
       → AttentionLayer  (Bahdanau-style learned attention)
-      → Dense(128, relu)  → Dropout(0.2)
+      → Dense(256, relu)  → Dropout(0.15)
+      → Dense(128, relu)  → Dropout(0.15)
       → Dense(num_classes, softmax)
 
 Loss:
-    FocalLoss(gamma=2.0, alpha=sqr_class_weights, label_smoothing=0.05)
+    FocalLoss(gamma=1.5, alpha=sqr_class_weights, label_smoothing=0.05)
     Per-class alpha from square-root frequency scaling (Cui et al. 2019).
     Label smoothing prevents overconfident predictions on dominant classes.
     See src/losses.py for details.

@@ -7,7 +7,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://docs.docker.com/compose/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**NeuroShield** is a production-quality real-time Network Intrusion Detection System (NIDS) powered by a hybrid **CNN-LSTM-Attention** deep learning classifier. It features a live Security Operations Center (SOC) dashboard with glassmorphism aesthetics, a REST API for real-time classification, and a built-in explainability engine that tells analysts *why* a connection was flagged.
+**NeuroShield** is a real-time Network Intrusion Detection System (NIDS) powered by a hybrid **CNN-BiLSTM-Attention** deep learning classifier. It features a live Security Operations Center (SOC) dashboard, an 18-endpoint REST API for real-time classification, and a built-in explainability engine that surfaces *why* a connection was flagged.
 
 > **Project Context:** Developed as a Summer Training Project by **Sukhman Singh** at **C-DAC Mohali**.
 > - 📄 **Full Technical Report:** [NEUROSHIELD_PROJECT_REPORT.pdf](NEUROSHIELD_PROJECT_REPORT.pdf)
@@ -30,25 +30,26 @@ graph TD
     G -->|Threat Probabilities| H(SOC Telemetry Queue)
     G --> X[Explainability Engine]
     X -->|Attention Weights + Feature Importance| H
-    H --> I[React glassmorphism Dashboard]
+    H --> I[React SOC Dashboard]
 ```
 
-### Deep Learning Pipeline
+### Deep Learning Pipeline *(matches `config.py`, `src/model.py`, `run_pipeline.py`)*
 
 ```
-Input:      (10, 42)           ← 10-record window × 42 features
-Conv1D(128, k=3) → BN → ReLU → SpatialDropout1D(0.2)  → (10, 128)
-Conv1D(256, k=3) → BN → ReLU → MaxPool1D(2)           → (5, 256)
+Input:      (10, 42)                                 ← 10-record window × 42 features
+Conv1D(128, k=3) → BN → ReLU → SpatialDropout1D(0.2) → (10, 128)
+Conv1D(256, k=3) → BN → ReLU → MaxPool1D(2)          → (5, 256)
 → SpatialDropout1D(0.2)
-BiLSTM(256) → Dropout(0.15)                           → (5, 512)
-AttentionLayer (Bahdanau-style)                       → (512,)
-Dense(256, relu) → Dropout(0.15)                      → (256,)
-Dense(128, relu) → Dropout(0.15)                      → (128,)
-Dense(5, softmax)                                     → (5,)
+BiLSTM(256) → Dropout(0.15)                          → (5, 512)
+AttentionLayer (Bahdanau-style)                      → (512,)
+Dense(256, relu) → Dropout(0.15)                     → (256,)
+Dense(128, relu) → Dropout(0.15)                     → (128,)
+Dense(5, softmax)                                    → (5,)
 
-Total Parameters: ~2.8M
-Loss:   FocalLoss(γ=1.5, α=cuberoot_class_weights, ε=0.05) ← boosts majority accuracy
-Metric: MacroF1Score (EarlyStopping monitor)
+Total Parameters: ~1.6M (1,595,013 total: 1,594,245 trainable, 768 non-trainable)
+Loss:   FocalLoss(γ=1.5, α=sqrt_class_weights, ε=0.05) ← improves minority-class recall
+        Recorded α (models/model_metadata.json): [1.38, 0.66, 0.72, 0.97, 2.94] for [DoS, Normal, Probe, R2L, U2R]
+Metric: MacroF1Score (EarlyStopping monitor: val_macro_f1)
 ```
 
 **Why this architecture?** See [RESEARCH_NOTES.md](RESEARCH_NOTES.md) for detailed justifications of every design decision.
@@ -57,7 +58,7 @@ Metric: MacroF1Score (EarlyStopping monitor)
 
 ## 📊 Training Results (UNSW-NB15)
 
-> Model trained on Google Colab T4 GPU. Training: 82,000 sequences, Validation: 15%, Test: 175,000 sequences.
+> Model trained on Google Colab T4 GPU (`34` epochs, `~255 s`, batch size `256`, Adam `lr=0.001`). Training: `~82,000` records (`15%` validation split), Test: `~175,000` records.
 
 | Metric | Score |
 |--------|-------|
@@ -73,25 +74,27 @@ Metric: MacroF1Score (EarlyStopping monitor)
 | **R2L** | 0.72 | 0.52 | 0.60 | 35,139 |
 | **U2R** | 0.21 | 0.33 | 0.26 | 1,263 |
 
-> *Note:* These metrics reflect the model's performance on the complete UNSW-NB15 test partition. Implementing square-root class weights and label smoothing has successfully resolved critical minority class recall limitations, boosting DoS recall by 48% and U2R recall by 87%.
+> *Note:* Square-root frequency class weights (`np.sqrt(counts)` in `run_pipeline.py`) paired with Focal Loss (`γ=1.5`) and label smoothing (`ε=0.05`) are used to improve minority-class recall (`DoS`, `U2R`) without synthetic oversampling.
 
 ---
 
-## 🛡️ Traffic Classification Categories
+## 🛡️ Traffic Classification Categories (UNSW-NB15 → 5-Class Schema)
 
-| Category | Description | Examples | Severity |
-|----------|-------------|----------|----------|
-| **Normal** | Safe, standard connection profiles | HTTP, file transfers | Benign |
-| **DoS** | Denial of Service resource exhaustion | Back, Teardrop, Neptune | Critical |
-| **Probe** | Reconnaissance and network scanning | Fuzzers, Scanning, Analysis | High |
-| **R2L** | Remote-to-Local unauthorized access | Exploits, Backdoors | High |
-| **U2R** | User-to-Root privilege escalation | Shellcode, Worms | Critical |
+UNSW-NB15 contains 9 attack categories plus `Normal`. To preserve a compact 5-class SOC severity schema (compatible with classic NIDS taxonomies), `config.py` applies the exact mapping below:
+
+| Output Class | Mapped UNSW-NB15 Categories (`config.py`) | Description | Severity |
+|--------------|-------------------------------------------|-------------|----------|
+| **Normal** | `Normal` | Safe, standard connection profiles | Benign |
+| **DoS** | `DoS` | Denial of Service resource exhaustion | Critical |
+| **Probe** | `Fuzzers`, `Reconnaissance`, `Analysis`, `Generic` | Scanning, fuzzing, analysis, and generic probes | High |
+| **R2L** | `Exploits`, `Backdoor` / `Backdoors` | Remote vulnerability exploitation and backdoors | High |
+| **U2R** | `Shellcode`, `Worm` / `Worms` | Shellcode execution and worm propagation | Critical |
 
 ---
 
 ## 🗂️ Dataset Support
 
-NeuroShield is optimized for **UNSW-NB15**, a modern, realistic network dataset:
+NeuroShield is configured for **UNSW-NB15**, a realistic modern network traffic dataset:
 
 ```bash
 # 1. Download CSV files from:
@@ -118,7 +121,7 @@ NeuroShield/
 ├── frontend/
 │   └── src/components/           # React SOC Dashboard (10 views)
 ├── src/
-│   ├── model.py                  # CNN-LSTM-Attention architecture
+│   ├── model.py                  # CNN-BiLSTM-Attention architecture
 │   ├── losses.py                 # FocalLoss implementation
 │   ├── metrics.py                # MacroF1Score custom metric
 │   ├── explainer.py              # Attention + feature importance explainability

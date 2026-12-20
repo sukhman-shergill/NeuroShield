@@ -39,11 +39,11 @@
 
 ## 3. Why Bidirectional LSTM Before the Attention Layer?
 
-**Decision**: Use a `Bidirectional(LSTM(128, return_sequences=True))` rather than a unidirectional LSTM.
+**Decision**: Use a `Bidirectional(LSTM(256, return_sequences=True))` rather than a unidirectional LSTM *(configured via `LSTM_UNITS_1 = 256` in `config.py`)*.
 
 **Reasoning**:
 
-In real-time intrusion detection, we process a *buffered window* of 10 records at once, not a true real-time stream. Within this window, we have access to both past and future context relative to any given record. A BiLSTM processes the sequence in both directions and concatenates the hidden states, giving the attention layer a 256-dimensional representation (128 forward + 128 backward) per time step.
+In real-time intrusion detection, we process a *buffered window* of 10 records at once, not a true single-packet stream. Within this window, we have access to both past and future context relative to any given record. A BiLSTM processes the sequence in both directions and concatenates the hidden states, giving the attention layer a **512-dimensional representation (256 forward + 256 backward)** per time step.
 
 This is especially valuable for attack patterns that have a distinct setup and teardown phase.
 
@@ -121,19 +121,19 @@ Many public ML notebooks get this wrong by calling `scaler.fit_transform(X)` on 
 
 ## 8. Why Focal Loss Instead of RandomOverSampler?
 
-**Decision**: Use `FocalLoss(gamma=2.0, alpha=0.25)` + `compute_class_weight` instead of RandomOverSampling for class imbalance.
+**Decision**: Use `FocalLoss(gamma=1.5, alpha=sqrt_class_weights, label_smoothing=0.05)` *(configured in `config.py` and `run_pipeline.py`)* instead of RandomOverSampling for class imbalance.
 
 **Reasoning**:
 
 Oversampling duplicates flat records. In sequence models, this creates overlapping windows where the same record appears multiple times sequentially, producing artificial temporal patterns that don't exist in real network traffic.
 
 **Focal Loss** (Lin et al., RetinaNet 2017) solves imbalance at the loss level:
-- `FL(p_t) = -alpha * (1 - p_t)^gamma * log(p_t)`
+- `FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)`
 - When `p_t` is high (easy, majority-class sample): `(1-p_t)^gamma → 0`, loss is suppressed
-- When `p_t` is low (hard, minority-class sample): `(1-p_t)^gamma → 1`, full loss applied
+- When `p_t` is low (hard, minority-class sample): `(1 - p_t)^gamma → 1`, full loss applied
 - The model is forced to focus on rare samples without any synthetic data
 
-Combined with `sklearn.compute_class_weight("balanced")` and, more recently, **square-root frequency class weights** (Cui et al. 2019) passed as the per-class `alpha` vector, this gives a strong signal for minority classes without distorting the data distribution.
+Passing **square-root frequency class weights** (`w_c ∝ 1/sqrt(N_c)`, normalized across the 5 classes in `run_pipeline.py`) as the per-class `alpha` vector balances minority-class recall against overall stability without distorting the temporal data distribution.
 
 ---
 
@@ -153,23 +153,22 @@ Macro F1 treats all 5 classes equally. A macro F1 of 0.70 means the model has re
 
 **Decision**: UNSW-NB15 is a modern, realistic network dataset captured from actual network traffic at UNSW Canberra, replacing legacy, simulated datasets.
 
-- The 5-class schema (Normal, DoS, Probe, R2L, U2R) is maintained via the attack category mapping in `config.py`.
+- The 5-class schema (`Normal`, `DoS`, `Probe`, `R2L`, `U2R`) is maintained via the explicit `ATTACK_MAPPING` table in `config.py` (`Fuzzers`, `Reconnaissance`, `Analysis`, `Generic` → `Probe`; `Exploits`, `Backdoor`/`Backdoors` → `R2L`; `Shellcode`, `Worm`/`Worms` → `U2R`).
 
 ---
 
-## 11. Why Cube-Root Class Weights Instead of Pure Focal Loss?
+## 11. Why Square-Root Frequency Class Weights Instead of Pure Focal Loss?
 
-**Decision**: Pass per-class cube-root frequency weights as the `alpha` vector in `FocalLoss`.
+**Decision**: Pass per-class **square-root frequency weights** (`np.sqrt(counts)` in `run_pipeline.py`) as the `alpha` vector in `FocalLoss`.
 
 **Reasoning**:
 
-Pure Focal Loss (scalar `alpha`) suppresses easy samples via the `(1-p_t)^gamma` term but treats all classes equally in gradient magnitude. With UNSW-NB15, `Normal` accounts for ~40% of samples and `U2R` for ~0.3%. 
+Pure Focal Loss (scalar `alpha`) suppresses easy samples via the `(1 - p_t)^gamma` term but treats all classes equally in gradient magnitude. Under UNSW-NB15 class imbalance, rare classes like `U2R` have far fewer samples than `Normal` and `Probe`.
 
-**Inverse-frequency weighting** (`w_c ∝ 1/N_c`) fixes this but produces extreme ratios (U2R/Normal ≈ 87×), causing gradient explosion and high false positive rates for rare classes.
+- **Inverse-frequency weighting** (`w_c ∝ 1/N_c`) produces extreme weight ratios that destabilize gradients and trigger excessive false positives on rare classes.
+- **Square-root frequency scaling** (`w_c = sum(sqrt(N)) / (K * sqrt(N_c))`) compresses those extremes into a stable range — recorded in `models/model_metadata.json` as `[1.38, 0.66, 0.72, 0.97, 2.94]` for `[DoS, Normal, Probe, R2L, U2R]` (~4.4× U2R-to-Normal ratio).
 
-**Square-root frequency scaling** (Cui et al., CVPR 2019) provides a robust minority-class signal but was found to overly penalize the dominant `Normal` class, pulling overall accuracy below 80%.
-
-**Cube-root frequency scaling** (`∛N_c`) flattens the weights further towards uniform. This balances the Focal Loss penalty by boosting the accuracy on the majority classes (`Normal` and `Probe`) without losing the ability to detect `DoS` and `U2R`. This modification was essential to break the 80% overall accuracy threshold.
+This improves minority-class recall (`DoS` and `U2R`) while keeping dominant-class precision strong (`Normal` F1 = `0.92`, `Probe` F1 = `0.85`). Stronger flattening (e.g., cube-root scaling) can be explored as a future precision/recall trade-off experiment.
 
 ---
 
@@ -200,5 +199,5 @@ where `K` is the number of classes. With ε=0.05 and K=5, the true class has tar
 2. Moustafa, N., & Slay, J. "UNSW-NB15: a comprehensive data set for network intrusion detection systems." MilCIS 2015.
 3. Tompson, J., et al. "Efficient Object Localization Using CNNs." CVPR 2015. (SpatialDropout)
 4. Bahdanau, D., et al. "Neural Machine Translation by Jointly Learning to Align and Translate." ICLR 2015. (Attention)
-5. Cui, Y., et al. "Class-Balanced Loss Based on Effective Number of Samples." CVPR 2019. (Square-Root Weighting)
+5. Cui, Y., et al. "Class-Balanced Loss Based on Effective Number of Samples." CVPR 2019. (Class-Balanced Reweighting)
 6. Szegedy, C., et al. "Rethinking the Inception Architecture for Computer Vision." CVPR 2016. (Label Smoothing)
